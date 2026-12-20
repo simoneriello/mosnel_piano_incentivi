@@ -142,6 +142,8 @@ tbody tr.row-pos{border-left-color:var(--oro);}
 tbody tr.row-neg{border-left-color:var(--bordeaux);}
 tbody tr.row-zero{border-left-color:#cbc3ab;}
 tbody tr.fuori-gara td{color:#9a917f;}
+.regole-bar{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;font-size:13px;color:var(--testo-mut);flex:1 1 100%;order:3;margin-top:6px;}
+.regole-bar label{display:flex;gap:6px;align-items:center;cursor:pointer;}
 tbody tr.fuori-gara .tot-cell{color:#9a917f;}
 tbody tr.riga-totale td{font-weight:700;background:#f3ede2;border-top:2px solid #d8cfbd;}
 tbody tr.riga-sezione td{background:#ece6da;color:var(--testo-mut);font-size:12.5px;padding:14px 16px;text-transform:none;}
@@ -252,6 +254,8 @@ const PARAMETRI_DEFAULT = {
   periodoFine: '2026-12',       // ...al 31 dicembre 2026
   subentriAttivi: true,         // chi subentra in una zona eredita i clienti del predecessore
   escludiNatalizi: true,        // esclude i clienti abitudinari natalizi
+  escludiClientiAgenti: true,   // esclude gli acquisti delle aziende degli agenti
+  premiumUnaReferenza: false,   // EBB + Parosé = 1 referenza anche nel bonus attivazione
   spentoDalAnno: null,          // null = anno della campagna (piano: nessun ordine dal 1/1/2026)
   // Agenti in gara (codice agente del gestionale). Gli altri non maturano premi.
   agentiInGara: '6, 8, 54, 57, 69, 88, 111, 127, 131, 155, 157, 161, 162, 168, 170, 181, 187, 188, 195, 207, 222, 227, 230, 232, 233, 235, 236, 237, 238, 239'
@@ -284,6 +288,11 @@ function toggleInGara(codAge, on){
   ricalcola(); salvaLocale(); renderDashboard();
 }
 
+function cambiaRegola(k, on){
+  STATE.parametri[k] = on;
+  ricalcola(); salvaLocale(); renderDashboard();
+}
+
 function codiciInGara(p){
   return new Set(String(p.agentiInGara || '').split(/[\s,;]+/).map(s=>s.trim().replace(/^0+(?=\d)/,'')).filter(Boolean));
 }
@@ -292,6 +301,46 @@ function codiciInGara(p){
    si confronta con i clienti che il predecessore aveva nella stessa zona:
    come dice il piano, il solo passaggio di un cliente non genera premi.
    prov: se indicato, vale solo per i clienti di quelle province. */
+/* Clienti che sono aziende o persone degli agenti stessi: esclusi dal calcolo
+   (non generano attivazioni, premium ne' contano nella fidelizzazione). */
+const CLIENTI_AGENTI = {
+  '5896':'Acetone di Alessandro Borri (Borri)',
+  '8732':'Virgili Rappresentanze (Virgili)',
+  '622':'Pettiti Oscar & C. (Pettiti)',
+  '3067':'Vannini Andrea (Vannini)',
+  '3117':'Cingolani Alessio (Cingolani)',
+  '6795':'Catozzi sas (Catozzi)',
+  '3043':'Awine srl (Awine)',
+  '4327':'Le Divin Scorda (Scorda)',
+  '4350':"L'Elisir sas (Elisir)",
+  '10113':'Montagni Daniela (Montagni)',
+  '4748':'Nozza Michele (Nozza)',
+  '3517':'Apollinari Filippo (Apollinari)',
+  '5846':'Prandi Pietro (Prandi)',
+  '6789':'Zanetta Simona (Methodos)',
+  '7569':'Enogenova srls (Enogenova)',
+  '10141':'Bellon Alessio (Bellon)',
+  '7801':'Tavani Stefano (Tavani)',
+  '8772':'Magnani Daniele (Magnani)',
+  '7173':'Martinelli Gianluca (Martinelli)',
+  '7834':'Divinarte (Divinarte)',
+  '734':'Enobox sas (Enobox)',
+  '9956':'Show Wine srl (Show Wine)',
+  '8223':'Quaranta Michelangelo (Quaranta)',
+  '10129':'Rodomisto Umberto Emilio (Rodomisto)',
+  '9417':'Ciavalini srl (Ciavalini)',
+  '10212':'Orunesu Lucia (Orunesu)',
+  '10541':'Recchioni srl (Recchioni)',
+  '11316':'Vava srl (Vava)',
+  '11510':'Gianelli Paolo (Gianelli)',
+  '11389':'Avvina snc (Avvina)',
+  '8177':'Pedersini Matteo (Avvina)',
+  '8374':'Bertazzoli Fabio (Avvina)',
+  '11628':'Antonio Franco (Franco)',
+  '11712':'Basile Costantino (Basile)',
+  '11815':'LG Agency srl (Laforgia)'
+};
+
 const SUBENTRI = [
   { da:'205', a:'233', nota:'Show Wine → Avvina (BS)' },
   { da:'173', a:'238', nota:'Di Cino → Basile (SO)' },
@@ -507,9 +556,13 @@ function referenzaPremium(descr){
 // Nome da mostrare: nel gestionale il Parosé ha merceologica "ROSE'"
 function nomeReferenza(d){ return d === "ROSE'" ? 'PAROSÉ' : d; }
 
-function numeroReferenze(o){
-  let n = 0;
-  o.referenze.forEach(q=>{ if(q > 0) n++; });
+function numeroReferenze(o, unisciPremium){
+  let n = 0, premium = false;
+  o.referenze.forEach((q, descr)=>{
+    if(q <= 0) return;
+    if(unisciPremium && referenzaPremium(descr)){ if(!premium){ premium = true; n++; } return; }
+    n++;
+  });
   return n;
 }
 
@@ -562,9 +615,9 @@ function motoreCalcolo(orders, parametri){
       const primo = campagna[0].data;
       const ordinatoPrima = storico.some(o => o.data >= L.spentoDal && o.data < primo);
       if(!ordinatoPrima){
-        const q = campagna.find(o => numeroReferenze(o) >= referenzeMinime && o.importoNetto >= ordineMinimoEuro);
+        const q = campagna.find(o => numeroReferenze(o, parametri.premiumUnaReferenza) >= referenzeMinime && o.importoNetto >= ordineMinimoEuro);
         if(q){
-          const nRef = numeroReferenze(q);
+          const nRef = numeroReferenze(q, parametri.premiumUnaReferenza);
           const premio = nRef >= 5 ? premio5 : nRef === 4 ? premio4 : premio3;
           const ev = {
             codCli, data: q.data, monthIndex: q.monthIndex, fascia: Math.min(nRef, 5), nRef, premio,
@@ -676,8 +729,9 @@ function calcolaSaldoNettoAnnuo(orders, parametri){
 function ricalcola(){
   if(STATE.orders.length===0) return;
   const p = STATE.parametri;
-  const orologio1 = motoreCalcolo(STATE.orders, p);
-  const orologio2 = calcolaSaldoNettoAnnuo(STATE.orders, p);
+  const ordini = p.escludiClientiAgenti ? STATE.orders.filter(o=>!CLIENTI_AGENTI[codNorm(o.codCli)]) : STATE.orders;
+  const orologio1 = motoreCalcolo(ordini, p);
+  const orologio2 = calcolaSaldoNettoAnnuo(ordini, p);
 
   const tuttiAgenti = new Set([...orologio1.keys(), ...orologio2.keys()]);
   const risultati = [];
@@ -848,6 +902,13 @@ function renderDashboard(){
           <span class="periodo-arrow">→ fine</span>
           ${selectMese('periodoFineMese', p.periodoFine)} ${selectAnno('periodoFineAnno', p.periodoFine)}
         </div>
+      </div>
+      <div class="regole-bar">
+        ${[['escludiClientiAgenti','Escludi aziende degli agenti'],
+           ['premiumUnaReferenza','EBB + Parosé = 1 referenza anche in attivazione'],
+           ['escludiNatalizi','Escludi clienti natalizi'],
+           ['subentriAttivi','Cambi di zona (Avvina = Show Wine, ecc.)']]
+          .map(([k,l])=>`<label><input type="checkbox" ${p[k]?'checked':''} onchange="cambiaRegola('${k}', this.checked)"> ${l}</label>`).join('')}
       </div>
       <div class="search-box">
         🔎 <input type="text" id="searchInput" placeholder="Cerca agente o zona..." value="${STATE.search}">
@@ -1150,6 +1211,14 @@ function apriParametri(){
               <span class="hint">Clienti che negli anni passati hanno fatto un solo ordine all'anno, sempre tra settembre e dicembre</span>
             </div>
 
+            <div class="param-field" style="grid-column:1/-1;">
+              <label><input type="checkbox" id="p_escludiClientiAgenti" ${p.escludiClientiAgenti?'checked':''}> Escludi gli acquisti delle aziende degli agenti</label>
+              <span class="hint">${Object.values(CLIENTI_AGENTI).join(' · ')}</span>
+            </div>
+            <div class="param-field" style="grid-column:1/-1;">
+              <label><input type="checkbox" id="p_premiumUnaReferenza" ${p.premiumUnaReferenza?'checked':''}> EBB + Parosé contano come 1 referenza anche nel bonus attivazione</label>
+            </div>
+
             <div class="param-divider">Bonus premium</div>
             <div class="param-field"><label>Primo inserimento EBB o Parosé (€)</label><input type="number" id="p_gettonePrestige" value="${p.gettonePrestige}"></div>
             <div class="param-field"><label>Bottiglie minime</label><input type="number" id="p_bottiglieMinimePremium" value="${p.bottiglieMinimePremium}"></div>
@@ -1199,6 +1268,8 @@ function salvaParametri(){
   });
   p.escludiNatalizi = document.getElementById('p_escludiNatalizi').checked;
   p.subentriAttivi = document.getElementById('p_subentriAttivi').checked;
+  p.escludiClientiAgenti = document.getElementById('p_escludiClientiAgenti').checked;
+  p.premiumUnaReferenza = document.getElementById('p_premiumUnaReferenza').checked;
   p.spentoDalAnno = parseInt(document.getElementById('p_spentoDalAnno').value, 10);
   if(p.spentoDalAnno === Number(p.periodoInizio.slice(0,4))) p.spentoDalAnno = null;
   p.agentiInGara = Array.from(document.querySelectorAll('.chk-agente')).filter(c=>c.checked).map(c=>c.value).join(', ') || 'nessuno';
@@ -1269,6 +1340,8 @@ function esportaExcel(){
     {Parametro:'Ordine minimo', Valore: p.ordineMinimoEuro + ' € + IVA, almeno ' + p.referenzeMinime + ' referenze diverse'},
     {Parametro:'Bonus attivazione', Valore: '3 ref ' + p.premio3 + ' € · 4 ref ' + p.premio4 + ' € · 5+ ref ' + p.premio5 + ' €'},
     {Parametro:'Abitudinari natalizi', Valore: p.escludiNatalizi ? 'esclusi' : 'inclusi'},
+    {Parametro:'Aziende degli agenti', Valore: p.escludiClientiAgenti ? 'escluse: ' + Object.values(CLIENTI_AGENTI).join(' · ') : 'incluse'},
+    {Parametro:'EBB + Parosé nel bonus attivazione', Valore: p.premiumUnaReferenza ? '1 referenza' : '2 referenze'},
     {Parametro:'Bonus premium (primo EBB o Parosé)', Valore: p.gettonePrestige + ' €, minimo ' + p.bottiglieMinimePremium + ' bottiglie'},
     {Parametro:'Bonus fidelizzazione', Valore: p.retentionValore + ' € per cliente netto; ' + p.finestraMesi + ' mesi fino a ' + p.periodoFine + ' contro i ' + p.finestraMesi + ' mesi prima'},
     {Parametro:'Cambi di zona', Valore: p.subentriAttivi ? SUBENTRI.map(s=>s.nota).join(' · ') : 'non considerati'},
