@@ -141,6 +141,10 @@ tbody tr{border-top:1px solid var(--bordo);border-left:3px solid transparent;cur
 tbody tr.row-pos{border-left-color:var(--oro);}
 tbody tr.row-neg{border-left-color:var(--bordeaux);}
 tbody tr.row-zero{border-left-color:#cbc3ab;}
+tbody tr.fuori-gara td{color:#9a917f;}
+tbody tr.fuori-gara .tot-cell{color:#9a917f;}
+tbody tr.riga-totale td{font-weight:700;background:#f3ede2;border-top:2px solid #d8cfbd;}
+tbody tr.riga-sezione td{background:#ece6da;color:var(--testo-mut);font-size:12.5px;padding:14px 16px;text-transform:none;}
 tbody tr:hover{background:var(--header-bg);}
 tbody td{padding:11px 14px;}
 tbody td:first-child{font-weight:500;}
@@ -264,6 +268,20 @@ function elencoAgenti(){
     m.set(cod, o.nomeAgente);
   });
   return Array.from(m, ([cod,nome])=>({cod,nome})).sort((a,b)=>a.nome.localeCompare(b.nome));
+}
+
+function codNorm(c){ return String(c).replace(/^0+(?=\d)/,''); }
+function risultatiInGara(){ return STATE.risultati.filter(r=>r.inGara); }
+
+// Spunta veloce dalla tabella: mette o toglie un agente dal totale.
+function toggleInGara(codAge, on){
+  const p = STATE.parametri;
+  let set = codiciInGara(p);
+  if(set.size===0) set = new Set(STATE.risultati.map(r=>codNorm(r.codAge)));
+  set.delete('nessuno');
+  if(on) set.add(codNorm(codAge)); else set.delete(codNorm(codAge));
+  p.agentiInGara = Array.from(set).join(', ') || 'nessuno';
+  ricalcola(); salvaLocale(); renderDashboard();
 }
 
 function codiciInGara(p){
@@ -678,9 +696,10 @@ function ricalcola(){
       totale: o1.totPremiAttivazione + o1.totGettoni + retention
     });
   });
-  // Solo gli agenti in gara maturano premi; gli altri non si mostrano.
+  // Solo gli agenti con la spunta entrano nel totale; gli altri si vedono a parte.
   const inGara = codiciInGara(p);
-  STATE.risultati = inGara.size ? risultati.filter(r => inGara.has(String(r.codAge).replace(/^0+(?=\d)/,''))) : risultati;
+  risultati.forEach(r=>{ r.inGara = inGara.size===0 || inGara.has(codNorm(r.codAge)); });
+  STATE.risultati = risultati;
 }
 
 /* ---------------- 5. RENDER: TOPBAR ---------------- */
@@ -810,7 +829,7 @@ function selectAnno(id, valorePeriodo){
 function renderDashboard(){
   const el = document.getElementById('screenDashboard');
   const p = STATE.parametri;
-  const risultati = STATE.risultati;
+  const risultati = risultatiInGara();
 
   const totAttivazione = risultati.reduce((s,a)=>s+a.totPremiAttivazione,0);
   const totGettoni = risultati.reduce((s,a)=>s+a.totGettoni,0);
@@ -845,7 +864,7 @@ function renderDashboard(){
       <div class="card card-total">
         <div class="card-label">Totale da liquidare</div>
         <div class="card-value">${fmt(totale)}</div>
-        <div class="card-sub">${risultati.length} agenti in gara</div>
+        <div class="card-sub">solo i ${risultati.length} agenti con la spunta</div>
       </div>
       <div class="card">
         <div class="card-label">Premi attivazione</div>
@@ -891,6 +910,7 @@ function renderDashboard(){
 }
 
 const COLONNE = [
+  {key:'inGara', label:'✓'},
   {key:'nome', label:'Agente'},
   {key:'nuoviNettiCount', label:'Nuovi (12 mesi)', num:true},
   {key:'persiNettiCount', label:'Persi (12 mesi)', num:true},
@@ -931,12 +951,14 @@ function renderTable(){
     return;
   }
 
-  body.innerHTML = rows.map(r=>{
+  const riga = r=>{
     const saldoClass = r.saldoNetto>0?'saldo-pos':(r.saldoNetto<0?'saldo-neg':'saldo-zero');
     const dotClass = r.saldoNetto>0?'dot-pos':(r.saldoNetto<0?'dot-neg':'dot-zero');
     const rowClass = r.saldoNetto>0?'row-pos':(r.saldoNetto<0?'row-neg':'row-zero');
+    const cod = r.codAge.replace(/'/g,"\\'");
     return `
-      <tr class="${rowClass}" onclick="apriDettaglioAgente('${r.codAge.replace(/'/g,"\\'")}')">
+      <tr class="${rowClass}${r.inGara?'':' fuori-gara'}" onclick="apriDettaglioAgente('${cod}')">
+        <td onclick="event.stopPropagation()" style="width:34px;"><input type="checkbox" ${r.inGara?'checked':''} title="Conta nel totale" onchange="toggleInGara('${cod}', this.checked)"></td>
         <td>${r.nome}</td>
         <td class="num">${r.nuoviNettiCount}</td>
         <td class="num">${r.persiNettiCount}</td>
@@ -947,7 +969,22 @@ function renderTable(){
         <td class="num tot-cell">${fmt(r.totale)}</td>
       </tr>
     `;
-  }).join('');
+  };
+  const dentro = rows.filter(r=>r.inGara), fuori = rows.filter(r=>!r.inGara);
+  const somma = (lista,k)=>lista.reduce((s,r)=>s+r[k],0);
+  const rigaTot = (lista, titolo)=>`
+      <tr class="riga-totale">
+        <td></td><td>${titolo}</td>
+        <td class="num">${somma(lista,'nuoviNettiCount')}</td><td class="num">${somma(lista,'persiNettiCount')}</td><td></td>
+        <td class="num">${fmt(somma(lista,'totPremiAttivazione'))}</td><td class="num">${fmt(somma(lista,'totGettoni'))}</td>
+        <td class="num">${fmt(somma(lista,'retention'))}</td><td class="num tot-cell">${fmt(somma(lista,'totale'))}</td>
+      </tr>`;
+  body.innerHTML = dentro.map(riga).join('')
+    + (dentro.length ? rigaTot(dentro, 'TOTALE AGENTI CON LA SPUNTA') : '')
+    + (fuori.length ? `
+      <tr class="riga-sezione"><td colspan="${COLONNE.length}">Agenti senza spunta (${fuori.length}) — risultati solo da vedere, <b>non entrano nel totale</b></td></tr>
+      ${fuori.map(riga).join('')}
+      ${rigaTot(fuori, 'Totale agenti senza spunta (non sommato)')}` : '');
 }
 
 function ordinaPer(key){
@@ -1053,7 +1090,7 @@ function apriDettaglioAgente(codAge){
             ${eventiPersi}
           </div>
           <div class="modal-total">
-            <span>Totale da liquidare</span>
+            <span>${ag.inGara ? 'Totale da liquidare' : 'Totale maturato — agente senza spunta, NON entra nel totale'}</span>
             <b>${fmt(ag.totale)}</b>
           </div>
         </div>
@@ -1179,8 +1216,10 @@ function ripristinaDefault(){
 /* ---------------- 10. EXPORT EXCEL ---------------- */
 function esportaExcel(){
   const p = STATE.parametri;
-  const righeTabella = STATE.risultati.slice().sort((a,b)=>b.totale-a.totale).map(r=>({
+  const ordinati = STATE.risultati.slice().sort((a,b)=> (b.inGara-a.inGara) || (b.totale-a.totale));
+  const righeTabella = ordinati.filter(r=>r.inGara).map(r=>({
     'Agente': r.nome,
+    'Nel totale': 'sì',
     'Attivazioni qualificate (premio)': r.nuoviQualificati,
     'Nuovi netti (fidelizzazione)': r.nuoviNettiCount,
     'Persi netti (fidelizzazione)': r.persiNettiCount,
@@ -1191,18 +1230,33 @@ function esportaExcel(){
     'Totale da liquidare (€)': Math.round(r.totale)
   }));
 
+  const G = risultatiInGara();
   const totRow = {
-    'Agente': 'TOTALE RETE',
-    'Attivazioni qualificate (premio)': STATE.risultati.reduce((s,a)=>s+a.nuoviQualificati,0),
-    'Nuovi netti (fidelizzazione)': STATE.risultati.reduce((s,a)=>s+a.nuoviNettiCount,0),
-    'Persi netti (fidelizzazione)': STATE.risultati.reduce((s,a)=>s+a.persiNettiCount,0),
-    'Saldo netto (12 mesi)': STATE.risultati.reduce((s,a)=>s+a.saldoNetto,0),
-    'Premi attivazione (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totPremiAttivazione,0)),
-    'Premium EBB/Parosé (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totGettoni,0)),
-    'Fidelizzazione (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.retention,0)),
-    'Totale da liquidare (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totale,0))
+    'Agente': 'TOTALE AGENTI CON LA SPUNTA',
+    'Attivazioni qualificate (premio)': G.reduce((s,a)=>s+a.nuoviQualificati,0),
+    'Nuovi netti (fidelizzazione)': G.reduce((s,a)=>s+a.nuoviNettiCount,0),
+    'Persi netti (fidelizzazione)': G.reduce((s,a)=>s+a.persiNettiCount,0),
+    'Saldo netto (12 mesi)': G.reduce((s,a)=>s+a.saldoNetto,0),
+    'Premi attivazione (€)': Math.round(G.reduce((s,a)=>s+a.totPremiAttivazione,0)),
+    'Premium EBB/Parosé (€)': Math.round(G.reduce((s,a)=>s+a.totGettoni,0)),
+    'Fidelizzazione (€)': Math.round(G.reduce((s,a)=>s+a.retention,0)),
+    'Totale da liquidare (€)': Math.round(G.reduce((s,a)=>s+a.totale,0))
   };
   righeTabella.push(totRow);
+  righeTabella.push({});
+  righeTabella.push({'Agente':'AGENTI SENZA SPUNTA — solo da vedere, non entrano nel totale'});
+  ordinati.filter(r=>!r.inGara).forEach(r=>righeTabella.push({
+    'Agente': r.nome,
+    'Nel totale': 'no',
+    'Attivazioni qualificate (premio)': r.nuoviQualificati,
+    'Nuovi netti (fidelizzazione)': r.nuoviNettiCount,
+    'Persi netti (fidelizzazione)': r.persiNettiCount,
+    'Saldo netto (12 mesi)': r.saldoNetto,
+    'Premi attivazione (€)': Math.round(r.totPremiAttivazione),
+    'Premium EBB/Parosé (€)': Math.round(r.totGettoni),
+    'Fidelizzazione (€)': Math.round(r.retention),
+    'Totale da liquidare (€)': Math.round(r.totale)
+  }));
 
   const L = limitiCampagna(p);
   const parametriRighe = [
@@ -1215,18 +1269,18 @@ function esportaExcel(){
     {Parametro:'Bonus premium (primo EBB o Parosé)', Valore: p.gettonePrestige + ' €, minimo ' + p.bottiglieMinimePremium + ' bottiglie'},
     {Parametro:'Bonus fidelizzazione', Valore: p.retentionValore + ' € per cliente netto; ' + p.finestraMesi + ' mesi fino a ' + p.periodoFine + ' contro i ' + p.finestraMesi + ' mesi prima'},
     {Parametro:'Cambi di zona', Valore: p.subentriAttivi ? SUBENTRI.map(s=>s.nota).join(' · ') : 'non considerati'},
-    {Parametro:'Agenti in gara (codici)', Valore: p.agentiInGara || 'tutti'},
+    {Parametro:'Agenti con la spunta (codici)', Valore: p.agentiInGara || 'tutti'},
     {Parametro:'Da verificare a mano', Valore: 'fatture non saldate e clienti con scaduti'},
     {Parametro:'Data/ora esportazione', Valore: new Date().toLocaleString('it-IT')}
   ];
 
   const dettaglio = [];
-  STATE.risultati.forEach(r=>{
-    r.attivazioni.forEach(a=>dettaglio.push({Agente:r.nome, Tipo:'Attivazione', Cliente:nomeCliente(a.codCli), 'Cod. cliente':a.codCli, Data:dataIT(a.data), 'Imponibile ordine (€)':Math.round(a.importo), Referenze:a.nRef + ' (' + a.referenze.map(nomeReferenza).join(', ') + ')', 'Premio (€)':a.premio, Note:a.maiVisto?'cliente mai visto':'cliente riattivato'}));
-    r.gettoni.forEach(g=>dettaglio.push({Agente:r.nome, Tipo:'Premium ' + g.referenza, Cliente:nomeCliente(g.codCli), 'Cod. cliente':g.codCli, Data:dataIT(g.data), Referenze:g.bottiglie + ' bottiglie', 'Premio (€)':g.importo}));
-    (r.esclusi||[]).forEach(x=>dettaglio.push({Agente:r.nome, Tipo:'Escluso', Cliente:nomeCliente(x.codCli), 'Cod. cliente':x.codCli, Data:dataIT(x.data), 'Premio (€)':0, Note:x.motivo}));
-    r.nuoviNetti.forEach(n=>dettaglio.push({Agente:r.nome, Tipo:'Fidelizzazione: nuovo', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:meseLabel(n.monthIndex)}));
-    r.persiNetti.forEach(n=>dettaglio.push({Agente:r.nome, Tipo:'Fidelizzazione: perso', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:'ultimo ' + meseLabel(n.ultimoAcquisto)}));
+  ordinati.forEach(r=>{
+    r.attivazioni.forEach(a=>dettaglio.push({'Nel totale':r.inGara?'sì':'no', Agente:r.nome, Tipo:'Attivazione', Cliente:nomeCliente(a.codCli), 'Cod. cliente':a.codCli, Data:dataIT(a.data), 'Imponibile ordine (€)':Math.round(a.importo), Referenze:a.nRef + ' (' + a.referenze.map(nomeReferenza).join(', ') + ')', 'Premio (€)':a.premio, Note:a.maiVisto?'cliente mai visto':'cliente riattivato'}));
+    r.gettoni.forEach(g=>dettaglio.push({'Nel totale':r.inGara?'sì':'no', Agente:r.nome, Tipo:'Premium ' + g.referenza, Cliente:nomeCliente(g.codCli), 'Cod. cliente':g.codCli, Data:dataIT(g.data), Referenze:g.bottiglie + ' bottiglie', 'Premio (€)':g.importo}));
+    (r.esclusi||[]).forEach(x=>dettaglio.push({'Nel totale':r.inGara?'sì':'no', Agente:r.nome, Tipo:'Escluso', Cliente:nomeCliente(x.codCli), 'Cod. cliente':x.codCli, Data:dataIT(x.data), 'Premio (€)':0, Note:x.motivo}));
+    r.nuoviNetti.forEach(n=>dettaglio.push({'Nel totale':r.inGara?'sì':'no', Agente:r.nome, Tipo:'Fidelizzazione: nuovo', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:meseLabel(n.monthIndex)}));
+    r.persiNetti.forEach(n=>dettaglio.push({'Nel totale':r.inGara?'sì':'no', Agente:r.nome, Tipo:'Fidelizzazione: perso', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:'ultimo ' + meseLabel(n.ultimoAcquisto)}));
   });
 
   const wb = XLSX.utils.book_new();
