@@ -475,7 +475,8 @@ function nomeCliente(codCli){
     40 € con 3 referenze, 50 € con 4, 60 € con 5 o piu'.
     Esclusi i clienti abitudinari natalizi.
   - Bonus premium: primo inserimento in assoluto di EBB o Parosé (min 6 bottiglie)
-    in un cliente che non le aveva mai avute: 30 € ciascuna.
+    in un cliente che non le aveva mai avute: 30 €. EBB e Parosé sono una sola
+    referenza premium: un solo gettone per cliente.
   - Il premio va all'agente che ha fatto l'ordine.
 */
 function meseAIndice(str){ // 'YYYY-MM' -> intero comparabile
@@ -582,26 +583,28 @@ function motoreCalcolo(orders, parametri){
     }
 
     // ---- 4.2 BONUS PREMIUM: primo inserimento EBB / Parosé ----
-    const giaAvuto = { 'EBB': false, 'Parosé': false };
-    storico.forEach(o=>{
-      const bt = { 'EBB': 0, 'Parosé': 0 };
-      o.referenze.forEach((qta, descr)=>{
-        const ref = referenzaPremium(descr);
-        if(ref) bt[ref] += qta;
-      });
-      ['EBB','Parosé'].forEach(ref=>{
-        if(bt[ref] <= 0 || giaAvuto[ref]) return;
-        giaAvuto[ref] = true;              // da qui in poi il cliente "l'ha gia' avuta"
-        if(!inCampagna(o)) return;
-        const ag = agente(o.codAge, o.nomeAgente);
-        if(bt[ref] >= bottiglieMinimePremium){
-          ag.gettoni.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie:bt[ref], importo:gettonePrestige });
-        } else {
-          ag.esclusi.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie:bt[ref], premio:0,
-                            motivo: 'premium ' + ref + ' con meno di ' + bottiglieMinimePremium + ' bottiglie' });
-        }
-      });
+    // EBB e Parosé contano come UNA sola referenza premium: un solo gettone per
+    // cliente, al primo ordine in assoluto che contiene EBB o Parosé.
+    // Le bottiglie EBB + Parosé dell'ordine si sommano per il minimo.
+    const primoPremium = storico.find(o=>{
+      let n = 0; o.referenze.forEach((qta, descr)=>{ if(referenzaPremium(descr)) n += qta; });
+      return n > 0;
     });
+    if(primoPremium && inCampagna(primoPremium)){
+      const o = primoPremium;
+      const bt = { 'EBB': 0, 'Parosé': 0 };
+      o.referenze.forEach((qta, descr)=>{ const ref = referenzaPremium(descr); if(ref) bt[ref] += qta; });
+      const nomi = ['EBB','Parosé'].filter(r=>bt[r]>0);
+      const bottiglie = bt['EBB'] + bt['Parosé'];
+      const ref = nomi.join(' + ');
+      const ag = agente(o.codAge, o.nomeAgente);
+      if(bottiglie >= bottiglieMinimePremium){
+        ag.gettoni.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie, importo:gettonePrestige });
+      } else {
+        ag.esclusi.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie, premio:0,
+                          motivo: 'premium ' + ref + ' con meno di ' + bottiglieMinimePremium + ' bottiglie' });
+      }
+    }
   });
 
   const risultati = new Map();
