@@ -231,25 +231,55 @@ tbody td:first-child{font-weight:500;}
    ========================================================================= */
 
 /* ---------------- 1. PARAMETRI DI DEFAULT (piano incentivi) ---------------- */
+/* Regole dalla presentazione "Piano incentivi rete commerciale — Canvass Nuove
+   Attivazioni, 15 settembre – 31 dicembre 2026". */
 const PARAMETRI_DEFAULT = {
   premio3: 40,
   premio4: 50,
   premio5: 60,
-  gettonePrestige: 40,
-  retentionValore: 50,
-  referenzeMinime: 3,
-  casseMinimePerReferenza: 1,   // 1 cassa = 6 bottiglie
-  finestraMesi: 12,
-  ordineMinimoCasse: 8,         // 7+1 = 7 pagate + 1 omaggio = 8 casse totali
-  periodoInizio: null,          // 'YYYY-MM', calcolato al primo avvio
-  periodoFine: null
+  gettonePrestige: 30,          // bonus premium: primo inserimento EBB o Parosé
+  bottiglieMinimePremium: 6,    // ...con almeno 6 bottiglie nell'ordine
+  retentionValore: 50,          // bonus fidelizzazione per ogni cliente netto in più
+  referenzeMinime: 3,           // 3 referenze diverse nell'ordine
+  ordineMinimoEuro: 450,        // ordine minimo € 450 + IVA (imponibile)
+  finestraMesi: 12,             // solo per il saldo netto della fidelizzazione
+  periodoInizio: '2026-09',     // campagna: dal 15 settembre...
+  giornoInizio: 15,
+  periodoFine: '2026-12',       // ...al 31 dicembre 2026
+  subentriAttivi: true,         // chi subentra in una zona eredita i clienti del predecessore
+  escludiNatalizi: true,        // esclude i clienti abitudinari natalizi
+  spentoDalAnno: null,          // null = anno della campagna (piano: nessun ordine dal 1/1/2026)
+  // Agenti in gara (codice agente del gestionale). Gli altri non maturano premi.
+  agentiInGara: '6, 8, 54, 57, 69, 88, 111, 127, 131, 155, 157, 161, 162, 168, 170, 181, 187, 188, 195, 207, 222, 227, 230, 232, 233, 235, 236, 237, 238, 239'
+  // Mancano ancora: Peano, Convertini, Lalli, Mariani (nome nel gestionale da confermare)
 };
 
-function defaultPeriodo(){
-  const now = new Date();
-  const anno = now.getFullYear();
-  return { inizio: anno + '-09', fine: anno + '-12' };
+// Agenti presenti nei dati (ultimi 24 mesi fino a fine campagna), per le spunte nei parametri.
+function elencoAgenti(){
+  const fine = meseAIndice(STATE.parametri.periodoFine);
+  const m = new Map();
+  STATE.orders.forEach(o=>{
+    if(o.monthIndex <= fine - 24) return;
+    const cod = String(o.codAge).replace(/^0+(?=\d)/,'');
+    m.set(cod, o.nomeAgente);
+  });
+  return Array.from(m, ([cod,nome])=>({cod,nome})).sort((a,b)=>a.nome.localeCompare(b.nome));
 }
+
+function codiciInGara(p){
+  return new Set(String(p.agentiInGara || '').split(/[\s,;]+/).map(s=>s.trim().replace(/^0+(?=\d)/,'')).filter(Boolean));
+}
+
+/* Zone passate da un agente a un altro. Per la fidelizzazione il nuovo agente
+   si confronta con i clienti che il predecessore aveva nella stessa zona:
+   come dice il piano, il solo passaggio di un cliente non genera premi.
+   prov: se indicato, vale solo per i clienti di quelle province. */
+const SUBENTRI = [
+  { da:'205', a:'233', nota:'Show Wine → Avvina (BS)' },
+  { da:'173', a:'238', nota:'Di Cino → Basile (SO)' },
+  { da:'206', a:'237', prov:['BR','TA'], nota:'Quaranta → Calia (BR, TA)' },
+  { da:'206', a:'239', nota:'Quaranta → Laforgia (BA, BAT)' }
+];
 
 /* ---------------- 2. STATO GLOBALE ---------------- */
 let STATE = {
@@ -264,7 +294,7 @@ let STATE = {
 };
 
 const LS_KEY = 'canvass_mosnel_v1';
-const SCHEMA_VERSION = 2; // incrementare ogni volta che cambia la struttura dei dati salvati
+const SCHEMA_VERSION = 3; // incrementare ogni volta che cambia la struttura dei dati salvati
 
 /* ---------------- 3. IMPORT & FILTRI EXCEL ---------------- */
 
@@ -285,6 +315,23 @@ function importaExcel(file){
   reader.readAsArrayBuffer(file);
 }
 
+// Data documento -> 'YYYY-MM-DD'. Excel la passa come numero seriale; per
+// sicurezza si accettano anche date e testi.
+function dataISO(v){
+  const pad = n => String(n).padStart(2,'0');
+  if(typeof v === 'number' && isFinite(v)){
+    const d = XLSX.SSF.parse_date_code(v);
+    if(d) return d.y + '-' + pad(d.m) + '-' + pad(d.d);
+  }
+  if(v instanceof Date && !isNaN(v)) return v.getFullYear() + '-' + pad(v.getMonth()+1) + '-' + pad(v.getDate());
+  const s = normalizza(v);
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(m) return m[1] + '-' + m[2] + '-' + m[3];
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if(m) return m[3] + '-' + pad(m[2]) + '-' + pad(m[1]);
+  return '';
+}
+
 function processaImport(json){
   let scartate = 0;
   const motivi = {};
@@ -299,28 +346,32 @@ function processaImport(json){
     const stato = normalizza(r.Stato).toUpperCase();
     const descr = normalizza(r.Descr_Merceologica);
     const nomeUp = nomeAgente.toUpperCase();
+    const tipoDoc = normalizza(r.Tipo_Doc);
 
-    // --- Filtri fissi (identici alla logica validata nel foglio Excel) ---
+    // --- Filtri fissi: solo canale agenti Italia ---
     if (AGENTI_ESCLUSI.has(codAge)) { scarta('agente escluso (999/99/95)'); return; }
     if (nomeUp.includes('PROVA') || nomeUp.includes('WINE CLUB')) { scarta('agente PROVA/WINE CLUB'); return; }
     if (descr.toUpperCase() === 'FONTECOLO') { scarta('riga FONTECOLO (olio)'); return; }
-    if (!descr) { scarta('riga senza referenza'); return; }
     if (stato !== '_ITALIA') { scarta('Stato diverso da _ITALIA'); return; }
+    if (tipoDoc === 'N.Acc.') { scarta('nota di credito (non è un ordine)'); return; }
 
     const anno = parseInt(r.Anno, 10);
     const mese = parseInt(r.Mese, 10);
-    if (!anno || !mese) { scarta('Anno/Mese mancante o non valido'); return; }
+    const data = dataISO(r.Data_Doc);
+    if (!anno || !mese || !data) { scarta('data mancante o non valida'); return; }
 
     rows.push({
       codCli: normalizza(r.Cod_Cli),
       ragioneSociale: normalizza(r.Ragione_Sociale),
       codAge: codAge || nomeAgente,
       nomeAgente: nomeAgente || ('Agente ' + codAge),
-      anno, mese,
+      anno, mese, data,
       numDoc: normalizza(r.Num_Doc),
-      descrMerc: descr,
+      tipoDoc,
+      descrMerc: descr,            // vuota = astucci, cofanetti, calici: contano nell'importo, non come referenza
       qtaPezzi: parseFloat(r.Qta_Pezzi) || 0,
       importoNetto: parseFloat(r.Importo_Netto) || 0,
+      prov: normalizza(r.Prov).toUpperCase(),
       regione: normalizza(r.Regione),
       stato
     });
@@ -330,11 +381,12 @@ function processaImport(json){
 
   const agenti = new Set(rows.map(r=>r.codAge));
   const clienti = new Set(rows.map(r=>r.codCli));
-  let dataMin = null, dataMax = null;
+  let dataMin = null, dataMax = null, giornoMax = '';
   rows.forEach(r=>{
     const idx = r.anno*12+r.mese;
     if(dataMin===null || idx<dataMin) dataMin = idx;
     if(dataMax===null || idx>dataMax) dataMax = idx;
+    if(r.data > giornoMax) giornoMax = r.data;
   });
 
   STATE.rows = rows;
@@ -346,36 +398,32 @@ function processaImport(json){
     scartate, motivi,
     agenti: agenti.size,
     clienti: clienti.size,
-    dataMin, dataMax
+    dataMin, dataMax, giornoMax
   };
-
-  if(!STATE.parametri.periodoInizio){
-    const p = defaultPeriodo();
-    STATE.parametri.periodoInizio = p.inizio;
-    STATE.parametri.periodoFine = p.fine;
-  }
 
   ricalcola();
   salvaLocale();
   renderImportReport();
 }
 
-// Aggrega le righe per ordine (Cod_Cli + Num_Doc): un ordine puo' contenere piu' referenze
+// Aggrega le righe per ordine (cliente + documento): un ordine contiene piu' referenze.
+// referenze = merceologiche con bottiglie > 0 (Brut, Satèn, Pas Dosé, Rosé, EBB, Parosé...)
 function buildOrders(rows){
   const map = new Map();
   rows.forEach(r=>{
-    const key = r.codCli + '||' + r.numDoc;
+    const key = r.codCli + '||' + r.numDoc + '||' + r.tipoDoc;
     if(!map.has(key)){
       map.set(key, {
         codCli: r.codCli, numDoc: r.numDoc,
-        codAge: r.codAge, nomeAgente: r.nomeAgente,
-        anno: r.anno, mese: r.mese, monthIndex: r.anno*12+r.mese,
-        referenze: new Map(), // descrizione -> qta pezzi totale
+        codAge: r.codAge, nomeAgente: r.nomeAgente, prov: r.prov,
+        anno: r.anno, mese: r.mese, monthIndex: r.anno*12+r.mese, data: r.data,
+        referenze: new Map(), // merceologica -> bottiglie
         importoNetto: 0
       });
     }
     const o = map.get(key);
-    o.referenze.set(r.descrMerc, (o.referenze.get(r.descrMerc)||0) + r.qtaPezzi);
+    if(r.data < o.data) o.data = r.data;
+    if(r.descrMerc) o.referenze.set(r.descrMerc, (o.referenze.get(r.descrMerc)||0) + r.qtaPezzi);
     o.importoNetto += r.importoNetto;
   });
   return Array.from(map.values());
@@ -400,158 +448,193 @@ function nomeCliente(codCli){
 
 /* ---------------- 4. MOTORE DI CALCOLO PREMI ---------------- */
 /*
-  Per ogni cliente si ricostruisce l'intero storico ordini (non solo il
-  periodo selezionato), perche' per stabilire se un cliente e' "nuovo" o
-  "perso" serve la finestra mobile di 12 mesi che puo' guardare fuori dal
-  periodo. I premi vengono pero' SEMPRE attribuiti solo se l'evento generatore
-  (primo ordine qualificante, prima referenza prestige, perdita del cliente)
-  cade dentro il periodo selezionato.
+  Regole del piano (presentazione Set-Dic 2026):
+  - Bonus attivazione: cliente "attivabile" = nessun ordine nell'anno della
+    campagna prima del suo primo ordine in campagna (ultimo ordine entro il
+    31/12 dell'anno prima, oppure mai visto). Premio sul primo ordine della
+    campagna con almeno 3 referenze diverse e imponibile >= 450 €: se il primo
+    ordine e' piccolo, il cliente si qualifica al riordino successivo.
+    40 € con 3 referenze, 50 € con 4, 60 € con 5 o piu'.
+    Esclusi i clienti abitudinari natalizi.
+  - Bonus premium: primo inserimento in assoluto di EBB o Parosé (min 6 bottiglie)
+    in un cliente che non le aveva mai avute: 30 € ciascuna.
+  - Il premio va all'agente che ha fatto l'ordine.
 */
 function meseAIndice(str){ // 'YYYY-MM' -> intero comparabile
   const [y,m] = str.split('-').map(Number);
   return y*12+m;
 }
+const pad2 = n => String(n).padStart(2,'0');
+
+function limitiCampagna(p){
+  const [fy, fm] = p.periodoFine.split('-').map(Number);
+  return {
+    inizio: p.periodoInizio + '-' + pad2(p.giornoInizio || 1),
+    fine: p.periodoFine + '-' + pad2(new Date(fy, fm, 0).getDate()),
+    inizioAnno: p.periodoInizio.slice(0,4) + '-01-01',
+    // cliente attivabile = nessun ordine da questa data fino all'attivazione
+    spentoDal: (p.spentoDalAnno || p.periodoInizio.slice(0,4)) + '-01-01'
+  };
+}
+
+// Merceologia -> referenza premium (nel gestionale il Parosé ha merceologica "ROSE'")
+function referenzaPremium(descr){
+  const d = descr.toUpperCase();
+  if(d.includes('EBB')) return 'EBB';
+  if(d === "ROSE'" || d === 'ROSE' || d.includes('PAROS')) return 'Parosé';
+  return null;
+}
+
+// Nome da mostrare: nel gestionale il Parosé ha merceologica "ROSE'"
+function nomeReferenza(d){ return d === "ROSE'" ? 'PAROSÉ' : d; }
+
+function numeroReferenze(o){
+  let n = 0;
+  o.referenze.forEach(q=>{ if(q > 0) n++; });
+  return n;
+}
+
+// Abitudinario natalizio: negli anni prima della campagna, ogni anno in cui ha
+// comprato ha fatto un solo ordine, sempre tra settembre e dicembre.
+function isNatalizio(storico, inizioAnnoISO){
+  const perAnno = new Map();
+  storico.forEach(o=>{
+    if(o.data >= inizioAnnoISO) return;
+    if(!perAnno.has(o.anno)) perAnno.set(o.anno, []);
+    perAnno.get(o.anno).push(o);
+  });
+  if(perAnno.size === 0) return false;
+  for(const lista of perAnno.values()){
+    if(lista.length !== 1 || lista[0].mese < 9) return false;
+  }
+  return true;
+}
 
 function motoreCalcolo(orders, parametri){
-  const startIdx = meseAIndice(parametri.periodoInizio);
-  const endIdx = meseAIndice(parametri.periodoFine);
+  const L = limitiCampagna(parametri);
   const {
-    finestraMesi, casseMinimePerReferenza, referenzeMinime, ordineMinimoCasse,
-    premio3, premio4, premio5, gettonePrestige, retentionValore
+    referenzeMinime, ordineMinimoEuro, bottiglieMinimePremium,
+    premio3, premio4, premio5, gettonePrestige
   } = parametri;
+  const inCampagna = o => o.data >= L.inizio && o.data <= L.fine;
 
-  // Raggruppa ordini per cliente, ordinati cronologicamente
   const clientMap = new Map();
   orders.forEach(o=>{
     if(!clientMap.has(o.codCli)) clientMap.set(o.codCli, []);
     clientMap.get(o.codCli).push(o);
   });
-  clientMap.forEach(list=>list.sort((a,b)=>a.monthIndex-b.monthIndex));
+  clientMap.forEach(list=>list.sort((a,b)=> a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
 
-  const agentiMap = new Map(); // codAge -> risultati (solo Orologio 1: attivazioni + gettoni)
+  const agentiMap = new Map();
   function agente(codAge, nome){
     if(!agentiMap.has(codAge)){
-      agentiMap.set(codAge, { codAge, nome, attivazioni:[], gettoni:[] });
+      agentiMap.set(codAge, { codAge, nome, attivazioni:[], gettoni:[], esclusi:[] });
     }
     const a = agentiMap.get(codAge);
     if(nome) a.nome = nome;
     return a;
   }
 
-  clientMap.forEach((storicoOrdini, codCli)=>{
-    const ordiniPeriodo = storicoOrdini.filter(o=>o.monthIndex>=startIdx && o.monthIndex<=endIdx);
+  clientMap.forEach((storico, codCli)=>{
+    const campagna = storico.filter(inCampagna);
 
-    // ---- 4.1 PREMIO ATTIVAZIONE (regola: nuovo cliente + N referenze + ordine minimo) ----
-    if(ordiniPeriodo.length>0){
-      const primoOrdine = ordiniPeriodo[0];
-      const haStoricoRecente = storicoOrdini.some(o =>
-        o.monthIndex < primoOrdine.monthIndex &&
-        o.monthIndex >= primoOrdine.monthIndex - finestraMesi
-      );
-      const isNuovo = !haStoricoRecente;
-
-      const refEntries = Array.from(primoOrdine.referenze.entries()).map(([descr, qta])=>({
-        descr, casse: qta/6
-      }));
-      const referenzeValide = refEntries.filter(r => r.casse >= casseMinimePerReferenza);
-      const totaleCasseOrdine = refEntries.reduce((s,r)=>s+r.casse, 0);
-
-      if(isNuovo && referenzeValide.length >= referenzeMinime && totaleCasseOrdine >= ordineMinimoCasse){
-        const fascia = referenzeValide.length >= 5 ? 5 : referenzeValide.length; // 3, 4 o 5+
-        const premio = fascia === 3 ? premio3 : fascia === 4 ? premio4 : premio5;
-        const ag = agente(primoOrdine.codAge, primoOrdine.nomeAgente);
-        ag.attivazioni.push({
-          codCli, monthIndex: primoOrdine.monthIndex, fascia, premio,
-          referenze: referenzeValide.map(r=>r.descr)
-        });
+    // ---- 4.1 BONUS ATTIVAZIONE ----
+    if(campagna.length > 0){
+      const primo = campagna[0].data;
+      const ordinatoPrima = storico.some(o => o.data >= L.spentoDal && o.data < primo);
+      if(!ordinatoPrima){
+        const q = campagna.find(o => numeroReferenze(o) >= referenzeMinime && o.importoNetto >= ordineMinimoEuro);
+        if(q){
+          const nRef = numeroReferenze(q);
+          const premio = nRef >= 5 ? premio5 : nRef === 4 ? premio4 : premio3;
+          const ev = {
+            codCli, data: q.data, monthIndex: q.monthIndex, fascia: Math.min(nRef, 5), nRef, premio,
+            importo: q.importoNetto,
+            referenze: Array.from(q.referenze.entries()).filter(e=>e[1]>0).map(e=>e[0]),
+            maiVisto: !storico.some(o => o.data < primo)
+          };
+          const ag = agente(q.codAge, q.nomeAgente);
+          if(parametri.escludiNatalizi && isNatalizio(storico, L.inizioAnno)){
+            ag.esclusi.push({ ...ev, motivo: 'abitudinario natalizio' });
+          } else {
+            ag.attivazioni.push(ev);
+          }
+        }
       }
     }
 
-    // ---- 4.2 GETTONE PRESTIGE (prima volta EBB o Parose in assoluto, su tutto lo storico) ----
-    let ebbGiaAvuto = false, paroseGiaAvuto = false;
-    storicoOrdini.forEach(o=>{
-      let presenteEBB = false, presenteParose = false;
+    // ---- 4.2 BONUS PREMIUM: primo inserimento EBB / Parosé ----
+    const giaAvuto = { 'EBB': false, 'Parosé': false };
+    storico.forEach(o=>{
+      const bt = { 'EBB': 0, 'Parosé': 0 };
       o.referenze.forEach((qta, descr)=>{
-        const d = descr.toUpperCase();
-        if(qta > 0 && d.includes('EBB')) presenteEBB = true;
-        if(qta > 0 && d.includes('PAROS')) presenteParose = true; // copre Parose/Parosé
+        const ref = referenzaPremium(descr);
+        if(ref) bt[ref] += qta;
       });
-      const inPeriodo = o.monthIndex >= startIdx && o.monthIndex <= endIdx;
-
-      if(presenteEBB && !ebbGiaAvuto){
-        if(inPeriodo){
-          const ag = agente(o.codAge, o.nomeAgente);
-          ag.gettoni.push({ codCli, monthIndex:o.monthIndex, referenza:'EBB', importo:gettonePrestige });
+      ['EBB','Parosé'].forEach(ref=>{
+        if(bt[ref] <= 0 || giaAvuto[ref]) return;
+        giaAvuto[ref] = true;              // da qui in poi il cliente "l'ha gia' avuta"
+        if(!inCampagna(o)) return;
+        const ag = agente(o.codAge, o.nomeAgente);
+        if(bt[ref] >= bottiglieMinimePremium){
+          ag.gettoni.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie:bt[ref], importo:gettonePrestige });
+        } else {
+          ag.esclusi.push({ codCli, data:o.data, monthIndex:o.monthIndex, referenza:ref, bottiglie:bt[ref], premio:0,
+                            motivo: 'premium ' + ref + ' con meno di ' + bottiglieMinimePremium + ' bottiglie' });
         }
-        ebbGiaAvuto = true;
-      }
-      if(presenteParose && !paroseGiaAvuto){
-        if(inPeriodo){
-          const ag = agente(o.codAge, o.nomeAgente);
-          ag.gettoni.push({ codCli, monthIndex:o.monthIndex, referenza:'Parosé', importo:gettonePrestige });
-        }
-        paroseGiaAvuto = true;
-      }
+      });
     });
   });
 
-  // ---- 4.4 TOTALI PER AGENTE (solo Orologio 1: premi attivazione + gettoni) ----
   const risultati = new Map();
   agentiMap.forEach((ag, codAge)=>{
-    const totPremiAttivazione = ag.attivazioni.reduce((s,a)=>s+a.premio, 0);
-    const totGettoni = ag.gettoni.reduce((s,g)=>s+g.importo, 0);
     risultati.set(codAge, {
       ...ag,
-      nuoviQualificati: ag.attivazioni.length, // premio-qualificati: 3+ referenze, ordine minimo (leva 1)
-      totPremiAttivazione, totGettoni
+      nuoviQualificati: ag.attivazioni.length,
+      totPremiAttivazione: ag.attivazioni.reduce((s,a)=>s+a.premio, 0),
+      totGettoni: ag.gettoni.reduce((s,g)=>s+g.importo, 0)
     });
   });
-
   return risultati;
 }
 
-/* ---------------- 4bis. MOTORE SALDO NETTO ANNUO — "OROLOGIO 2" (indipendente dal periodo campagna) ---------------- */
+/* ---------------- 4bis. BONUS FIDELIZZAZIONE — saldo netto annuo ---------------- */
 /*
-  Un cliente HORECA tipico riordina ogni 3-4 mesi: se il saldo netto (usato SOLO per il bonus
-  retention) venisse calcolato guardando solo i mesi della campagna (es. Set-Dic, 4 mesi), qualunque
-  cliente il cui ciclo di riordino non cada per caso in quella finestra corta risulterebbe "perso"
-  anche se in realta' e' un cliente regolare che comprera' a gennaio o a maggio.
-
-  Per questo il saldo netto usa un orologio completamente separato dal periodo campagna:
-  - Si guardano SEMPRE i 12 mesi pieni che terminano con la fine del periodo campagna (periodoFine),
-    a prescindere da quale inizio periodo l'utente abbia scelto in dashboard.
-  - Si confrontano con i 12 mesi pieni immediatamente precedenti.
-  - Per ogni agente si calcola l'insieme dei clienti da lui serviti in ciascuna delle due finestre
-    (non "a quale agente attribuire il singolo cliente": un cliente puo' benissimo comparire nella
-    finestra di un agente e in quella di un altro se e' stato riassegnato nel tempo — si guarda cosa
-    e' successo REALMENTE sotto ciascun agente, finestra per finestra).
-  - Nuovi netti (per l'agente) = clienti presenti nella finestra corrente ma non in quella precedente.
-  - Persi netti (per l'agente)  = clienti presenti nella finestra precedente ma non in quella corrente.
-  Questi due insiemi possono includere ordini che cadono FUORI dal periodo campagna scelto (es. un
-  cliente che ha comprato a marzo e non e' piu' tornato: e' "perso" ai fini della retention anche se
-  marzo non fa parte del periodo Set-Dic).
+  Al 31/12, su tutto l'anno (non solo sui mesi di campagna): per ogni agente
+  clienti dei 12 mesi che finiscono a fine campagna contro i 12 mesi prima.
+  Nuovi = clienti che ci sono ora e non c'erano; persi = il contrario.
+  Saldo positivo -> 50 € per ogni cliente netto in piu'; saldo <= 0 -> niente.
+  Con i subentri attivi, i clienti del predecessore nella stessa zona contano
+  come clienti del nuovo agente: il solo passaggio non crea "nuovi".
 */
+function agenteEffettivo(o, parametri){
+  if(!parametri.subentriAttivi) return o.codAge;
+  for(const s of SUBENTRI){
+    if(o.codAge === s.da && (!s.prov || s.prov.includes(o.prov))) return s.a;
+  }
+  return o.codAge;
+}
+
 function calcolaSaldoNettoAnnuo(orders, parametri){
   const endIdx = meseAIndice(parametri.periodoFine);
   const finestra = parametri.finestraMesi;
-  const winBStart = endIdx - finestra + 1, winBEnd = endIdx;               // finestra corrente
-  const winAStart = winBStart - finestra, winAEnd = winBStart - 1;         // finestra precedente
+  const winBStart = endIdx - finestra + 1, winBEnd = endIdx;
+  const winAStart = winBStart - finestra, winAEnd = winBStart - 1;
 
-  const clientiB = new Map(); // codAge -> Map(codCli -> ultimo ordine in finestra B, per data display)
-  const clientiA = new Map(); // codAge -> Map(codCli -> ultimo ordine in finestra A)
-  const nomi = new Map();
-
+  const clientiB = new Map(), clientiA = new Map(), nomi = new Map();
   orders.forEach(o=>{
-    nomi.set(o.codAge, o.nomeAgente);
+    const age = agenteEffettivo(o, parametri);
+    if(age === o.codAge) nomi.set(age, o.nomeAgente);
+    else if(!nomi.has(age)) nomi.set(age, age);
     if(o.monthIndex >= winBStart && o.monthIndex <= winBEnd){
-      if(!clientiB.has(o.codAge)) clientiB.set(o.codAge, new Map());
-      const m = clientiB.get(o.codAge);
-      if(!m.has(o.codCli) || o.monthIndex < m.get(o.codCli)) m.set(o.codCli, o.monthIndex); // primo ordine nella finestra
+      if(!clientiB.has(age)) clientiB.set(age, new Map());
+      const m = clientiB.get(age);
+      if(!m.has(o.codCli) || o.monthIndex < m.get(o.codCli)) m.set(o.codCli, o.monthIndex);
     }
     if(o.monthIndex >= winAStart && o.monthIndex <= winAEnd){
-      if(!clientiA.has(o.codAge)) clientiA.set(o.codAge, new Map());
-      const m = clientiA.get(o.codAge);
-      if(!m.has(o.codCli) || o.monthIndex > m.get(o.codCli)) m.set(o.codCli, o.monthIndex); // ultimo ordine nella finestra
+      if(!clientiA.has(age)) clientiA.set(age, new Map());
+      const m = clientiA.get(age);
+      if(!m.has(o.codCli) || o.monthIndex > m.get(o.codCli)) m.set(o.codCli, o.monthIndex);
     }
   });
 
@@ -560,44 +643,44 @@ function calcolaSaldoNettoAnnuo(orders, parametri){
   tuttiAgenti.forEach(codAge=>{
     const mapB = clientiB.get(codAge) || new Map();
     const mapA = clientiA.get(codAge) || new Map();
-    const nuoviNetti = [];
+    const nuoviNetti = [], persiNetti = [];
     mapB.forEach((monthIndex, codCli)=>{ if(!mapA.has(codCli)) nuoviNetti.push({ codCli, monthIndex }); });
-    const persiNetti = [];
     mapA.forEach((monthIndex, codCli)=>{ if(!mapB.has(codCli)) persiNetti.push({ codCli, ultimoAcquisto: monthIndex }); });
     risultato.set(codAge, { codAge, nome: nomi.get(codAge), nuoviNetti, persiNetti, winBStart, winBEnd, winAStart, winAEnd });
   });
   return risultato;
 }
 
-/* ---------------- 4ter. UNIONE DEI DUE OROLOGI + TOTALI FINALI PER AGENTE ---------------- */
+/* ---------------- 4ter. UNIONE + TOTALI FINALI PER AGENTE ---------------- */
 function ricalcola(){
   if(STATE.orders.length===0) return;
-  const orologio1 = motoreCalcolo(STATE.orders, STATE.parametri);   // attivazioni + gettoni (periodo campagna)
-  const orologio2 = calcolaSaldoNettoAnnuo(STATE.orders, STATE.parametri); // saldo netto annuo (retention)
+  const p = STATE.parametri;
+  const orologio1 = motoreCalcolo(STATE.orders, p);
+  const orologio2 = calcolaSaldoNettoAnnuo(STATE.orders, p);
 
   const tuttiAgenti = new Set([...orologio1.keys(), ...orologio2.keys()]);
-  const retentionValore = STATE.parametri.retentionValore;
-
   const risultati = [];
   tuttiAgenti.forEach(codAge=>{
-    const o1 = orologio1.get(codAge) || { codAge, nome:null, attivazioni:[], gettoni:[], nuoviQualificati:0, totPremiAttivazione:0, totGettoni:0 };
+    const o1 = orologio1.get(codAge) || { codAge, nome:null, attivazioni:[], gettoni:[], esclusi:[], nuoviQualificati:0, totPremiAttivazione:0, totGettoni:0 };
     const o2 = orologio2.get(codAge) || { codAge, nome:null, nuoviNetti:[], persiNetti:[] };
     const nome = o1.nome || o2.nome || codAge;
     const saldoNetto = o2.nuoviNetti.length - o2.persiNetti.length;
-    const retention = saldoNetto > 0 ? saldoNetto * retentionValore : 0;
+    const retention = saldoNetto > 0 ? saldoNetto * p.retentionValore : 0;
+    const predecessori = p.subentriAttivi ? SUBENTRI.filter(s=>s.a===codAge).map(s=>s.nota) : [];
     risultati.push({
       codAge, nome,
-      attivazioni: o1.attivazioni, gettoni: o1.gettoni,
+      attivazioni: o1.attivazioni, gettoni: o1.gettoni, esclusi: o1.esclusi,
       nuoviQualificati: o1.nuoviQualificati,
       totPremiAttivazione: o1.totPremiAttivazione, totGettoni: o1.totGettoni,
       nuoviNetti: o2.nuoviNetti, persiNetti: o2.persiNetti,
       nuoviNettiCount: o2.nuoviNetti.length, persiNettiCount: o2.persiNetti.length,
-      saldoNetto, retention,
+      saldoNetto, retention, predecessori,
       totale: o1.totPremiAttivazione + o1.totGettoni + retention
     });
   });
-
-  STATE.risultati = risultati;
+  // Solo gli agenti in gara maturano premi; gli altri non si mostrano.
+  const inGara = codiciInGara(p);
+  STATE.risultati = inGara.size ? risultati.filter(r => inGara.has(String(r.codAge).replace(/^0+(?=\d)/,''))) : risultati;
 }
 
 /* ---------------- 5. RENDER: TOPBAR ---------------- */
@@ -660,7 +743,7 @@ function renderImportReport(){
         <div class="import-stat"><b>${r.righeValide.toLocaleString('it-IT')}</b><span>righe valide</span></div>
         <div class="import-stat"><b>${r.agenti}</b><span>agenti</span></div>
         <div class="import-stat"><b>${r.clienti.toLocaleString('it-IT')}</b><span>clienti</span></div>
-        <div class="import-stat"><b>${meseLabel(r.dataMin)} → ${meseLabel(r.dataMax)}</b><span>periodo dati</span></div>
+        <div class="import-stat"><b>${meseLabel(r.dataMin)} → ${r.giornoMax ? dataIT(r.giornoMax) : meseLabel(r.dataMax)}</b><span>periodo dati</span></div>
       </div>
       ${r.scartate>0 ? `<div class="import-warn"><b>${r.scartate}</b> righe scartate dai filtri:<br>${motiviHtml}</div>` : ''}
       <div style="margin-top:16px;text-align:right;">
@@ -689,6 +772,11 @@ function nuovoImport(){
 
 /* ---------------- 7. RENDER: DASHBOARD ---------------- */
 function fmt(n){ return '€ ' + Math.round(n).toLocaleString('it-IT'); }
+function dataIT(iso){ if(!iso) return '—'; const [y,m,d] = iso.split('-'); return d + '/' + m + '/' + y; }
+function selectGiorno(id, giorno){
+  let o=''; for(let g=1; g<=31; g++) o += `<option value="${g}" ${g===(giorno||1)?'selected':''}>${g}</option>`;
+  return `<select id="${id}">${o}</select>`;
+}
 
 // Selettori mese/anno "a prova di browser": Safari non supporta <input type="month">,
 // quindi il periodo campagna si sceglie con due <select> invece dell'input nativo.
@@ -733,9 +821,9 @@ function renderDashboard(){
     <div class="controls-row">
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <div class="periodo-pill">
-          📅 Periodo
-          ${selectMese('periodoInizioMese', p.periodoInizio)} ${selectAnno('periodoInizioAnno', p.periodoInizio)}
-          <span class="periodo-arrow">→</span>
+          📅 Campagna dal
+          ${selectGiorno('periodoInizioGiorno', p.giornoInizio)} ${selectMese('periodoInizioMese', p.periodoInizio)} ${selectAnno('periodoInizioAnno', p.periodoInizio)}
+          <span class="periodo-arrow">→ fine</span>
           ${selectMese('periodoFineMese', p.periodoFine)} ${selectAnno('periodoFineAnno', p.periodoFine)}
         </div>
       </div>
@@ -745,28 +833,30 @@ function renderDashboard(){
     </div>
 
     <div class="orologio-note">
-      ℹ️ <b>Premi attivazione</b> e <b>gettoni prestige</b> sono calcolati sul periodo campagna qui sopra.
-      <b>Saldo netto e retention</b> invece guardano sempre i ${p.finestraMesi} mesi pieni terminanti a
-      <b>${p_meseLungo(p.periodoFine)}</b> confrontati con i ${p.finestraMesi} mesi precedenti — non solo sul periodo campagna —
-      per non penalizzare i clienti con cicli di riordino più lunghi dei mesi selezionati.
+      ℹ️ <b>Attivazioni</b> e <b>premium</b>: ordini dal ${dataIT(limitiCampagna(p).inizio)} al ${dataIT(limitiCampagna(p).fine)}.
+      Cliente attivabile = nessun ordine dal ${dataIT(limitiCampagna(p).spentoDal)} fino all'attivazione; ordine con almeno ${p.referenzeMinime} referenze e ${fmt(p.ordineMinimoEuro)} + IVA.
+      <b>Fidelizzazione</b>: clienti dei ${p.finestraMesi} mesi fino a ${p_meseLungo(p.periodoFine)} contro i ${p.finestraMesi} mesi prima (tutto l'anno, non solo la campagna).
+      ${STATE.importReport && STATE.importReport.giornoMax && STATE.importReport.giornoMax < limitiCampagna(p).fine
+        ? `<br>⚠️ <b>Dati aggiornati al ${dataIT(STATE.importReport.giornoMax)}</b>: il calcolo non è ancora definitivo. In particolare la fidelizzazione conta come "persi" anche i clienti che devono ancora riordinare nei giorni mancanti.` : ''}
+      <br>✋ Da controllare a mano prima di pagare: <b>fatture non saldate</b> e <b>clienti con scaduti</b> (non sono nel file vendite). Pagamento dal 1° marzo ${Number(p.periodoFine.slice(0,4))+1}, solo per fatture pagate.
     </div>
 
     <div class="summary-cards">
       <div class="card card-total">
         <div class="card-label">Totale da liquidare</div>
         <div class="card-value">${fmt(totale)}</div>
-        <div class="card-sub">${risultati.length} agenti con premi maturati</div>
+        <div class="card-sub">${risultati.length} agenti in gara</div>
       </div>
       <div class="card">
         <div class="card-label">Premi attivazione</div>
         <div class="card-value" style="color:var(--bordeaux)">${fmt(totAttivazione)}</div>
       </div>
       <div class="card">
-        <div class="card-label">Gettoni prestige</div>
+        <div class="card-label">Premium EBB / Parosé</div>
         <div class="card-value" style="color:var(--oro)">${fmt(totGettoni)}</div>
       </div>
       <div class="card">
-        <div class="card-label">Retention</div>
+        <div class="card-label">Fidelizzazione</div>
         <div class="card-value" style="color:var(--oro-dark)">${fmt(totRetention)}</div>
       </div>
     </div>
@@ -781,6 +871,7 @@ function renderDashboard(){
   `;
 
   const aggiornaPeriodo = ()=>{
+    STATE.parametri.giornoInizio = parseInt(document.getElementById('periodoInizioGiorno').value, 10);
     const mi = document.getElementById('periodoInizioMese').value;
     const ai = document.getElementById('periodoInizioAnno').value;
     const mf = document.getElementById('periodoFineMese').value;
@@ -789,7 +880,7 @@ function renderDashboard(){
     STATE.parametri.periodoFine = af + '-' + mf;
     ricalcola(); salvaLocale(); renderDashboard();
   };
-  ['periodoInizioMese','periodoInizioAnno','periodoFineMese','periodoFineAnno'].forEach(id=>{
+  ['periodoInizioGiorno','periodoInizioMese','periodoInizioAnno','periodoFineMese','periodoFineAnno'].forEach(id=>{
     document.getElementById(id).addEventListener('change', aggiornaPeriodo);
   });
   document.getElementById('searchInput').addEventListener('input', e=>{
@@ -805,8 +896,8 @@ const COLONNE = [
   {key:'persiNettiCount', label:'Persi (12 mesi)', num:true},
   {key:'saldoNetto', label:'Saldo netto', num:true},
   {key:'totPremiAttivazione', label:'Premi attiv.', num:true},
-  {key:'totGettoni', label:'Prestige', num:true},
-  {key:'retention', label:'Retention', num:true},
+  {key:'totGettoni', label:'Premium', num:true},
+  {key:'retention', label:'Fidelizz.', num:true},
   {key:'totale', label:'Totale', num:true}
 ];
 
@@ -874,7 +965,7 @@ function apriDettaglioAgente(codAge){
     <div class="event-row">
       <div class="ev-left">
         <span class="ev-cli">${nomeCliente(a.codCli)}<span class="ev-code">#${a.codCli}</span></span>
-        <span class="ev-meta">${meseLabel(a.monthIndex)} · ${a.fascia}+ referenze (${a.referenze.join(', ')})</span>
+        <span class="ev-meta">${dataIT(a.data)} · ${fmt(a.importo)} · ${a.nRef} referenze (${a.referenze.map(nomeReferenza).join(', ')})${a.maiVisto?' · cliente mai visto':''}</span>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
         <span class="event-tag tag-attivazione">Attivazione</span>
@@ -887,14 +978,24 @@ function apriDettaglioAgente(codAge){
     <div class="event-row">
       <div class="ev-left">
         <span class="ev-cli">${nomeCliente(g.codCli)}<span class="ev-code">#${g.codCli}</span></span>
-        <span class="ev-meta">${meseLabel(g.monthIndex)} · prima volta ${g.referenza}</span>
+        <span class="ev-meta">${dataIT(g.data)} · prima volta ${g.referenza} · ${g.bottiglie} bottiglie</span>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
-        <span class="event-tag tag-gettone">Prestige</span>
+        <span class="event-tag tag-gettone">Premium</span>
         <span class="ev-value">${fmt(g.importo)}</span>
       </div>
     </div>
-  `).join('') || '<div class="empty-note">Nessun gettone prestige nel periodo.</div>';
+  `).join('') || '<div class="empty-note">Nessun premium nel periodo.</div>';
+
+  const eventiEsclusi = (ag.esclusi||[]).slice().sort((a,b)=> a.data<b.data?1:-1).map(x=>`
+    <div class="event-row">
+      <div class="ev-left">
+        <span class="ev-cli">${nomeCliente(x.codCli)}<span class="ev-code">#${x.codCli}</span></span>
+        <span class="ev-meta">${dataIT(x.data)} · ${x.motivo}${x.importo?(' · '+fmt(x.importo)):''}</span>
+      </div>
+      <span class="event-tag tag-perso">Non pagato</span>
+    </div>
+  `).join('');
 
   const eventiPersi = ag.persiNetti.slice().sort((a,b)=>b.ultimoAcquisto-a.ultimoAcquisto).map(p=>`
     <div class="event-row">
@@ -917,7 +1018,8 @@ function apriDettaglioAgente(codAge){
   `).join('') || '<div class="empty-note">Nessun cliente nuovo in questa finestra.</div>';
 
   const p = STATE.parametri;
-  const notaOrologio2 = `Confronta i ${p.finestraMesi} mesi terminanti a ${p_meseLungo(p.periodoFine)} con i ${p.finestraMesi} mesi precedenti — sempre così, indipendentemente dall'inizio del periodo campagna scelto sopra. Può includere clienti il cui ultimo/primo ordine cade fuori dal periodo campagna.`;
+  const notaPred = ag.predecessori && ag.predecessori.length ? ` Contiene anche i clienti della zona ereditata (${ag.predecessori.join('; ')}): il solo passaggio di zona non crea clienti nuovi.` : '';
+  const notaOrologio2 = notaPred + ` Confronta i ${p.finestraMesi} mesi terminanti a ${p_meseLungo(p.periodoFine)} con i ${p.finestraMesi} mesi precedenti — sempre così, indipendentemente dall'inizio del periodo campagna scelto sopra. Può includere clienti il cui ultimo/primo ordine cade fuori dal periodo campagna.`;
 
   document.getElementById('modalRoot').innerHTML = `
     <div class="overlay" onclick="if(event.target===this) chiudiModale()">
@@ -925,7 +1027,7 @@ function apriDettaglioAgente(codAge){
         <div class="modal-header">
           <div>
             <h2>${ag.nome}</h2>
-            <p>Dettaglio verificabile dei premi maturati nel periodo ${p_meseLungo(STATE.parametri.periodoInizio)} → ${p_meseLungo(STATE.parametri.periodoFine)}</p>
+            <p>Dettaglio dei premi della campagna ${dataIT(limitiCampagna(STATE.parametri).inizio)} → ${dataIT(limitiCampagna(STATE.parametri).fine)}</p>
           </div>
           <button class="modal-close" onclick="chiudiModale()">✕</button>
         </div>
@@ -935,11 +1037,15 @@ function apriDettaglioAgente(codAge){
             ${eventiAttivazione}
           </div>
           <div class="modal-section">
-            <h4>Gettoni prestige EBB / Parosé (${ag.gettoni.length})</h4>
+            <h4>Premium: primo inserimento EBB / Parosé (${ag.gettoni.length})</h4>
             ${eventiGettone}
           </div>
+          ${eventiEsclusi ? `<div class="modal-section">
+            <h4>Esclusi dal premio (${ag.esclusi.length})</h4>
+            ${eventiEsclusi}
+          </div>` : ''}
           <div class="modal-section">
-            <h4>Saldo netto annuo — per la retention (saldo ${ag.saldoNetto>0?'+':''}${ag.saldoNetto})</h4>
+            <h4>Fidelizzazione — saldo netto annuo (saldo ${ag.saldoNetto>0?'+':''}${ag.saldoNetto})</h4>
             <p style="font-size:12px;color:var(--testo-mut);margin:-4px 0 12px;">${notaOrologio2}</p>
             <div style="font-size:12px;font-weight:700;color:var(--oro-dark);text-transform:uppercase;letter-spacing:.03em;margin-bottom:8px;">Nuovi netti (${ag.nuoviNetti.length})</div>
             ${eventiNuoviNetti}
@@ -979,49 +1085,60 @@ function apriParametri(){
         </div>
         <div class="modal-body">
           <div class="param-grid">
-            <div class="param-divider">Periodo campagna — per attivazioni e gettoni prestige (Orologio 1)</div>
             <div class="param-field" style="grid-column:1/-1;">
-              <span class="hint" style="font-size:11.5px;">Il periodo campagna (data inizio/fine) si sceglie nella dashboard, sopra la tabella. Qui sotto solo i valori €/soglie che lo riguardano.</span>
+              <span class="hint" style="font-size:11.5px;">Le date della campagna si scelgono nella dashboard, sopra la tabella.</span>
             </div>
-            <div class="param-divider">Premio attivazione a scala</div>
+            <div class="param-divider">Bonus attivazione</div>
             <div class="param-field"><label>3 referenze (€)</label><input type="number" id="p_premio3" value="${p.premio3}"></div>
             <div class="param-field"><label>4 referenze (€)</label><input type="number" id="p_premio4" value="${p.premio4}"></div>
-            <div class="param-field"><label>5+ referenze (€)</label><input type="number" id="p_premio5" value="${p.premio5}"></div>
-            <div class="param-field"><label>Referenze minime per qualificare</label><input type="number" id="p_referenzeMinime" value="${p.referenzeMinime}"></div>
+            <div class="param-field"><label>5 o più referenze (€)</label><input type="number" id="p_premio5" value="${p.premio5}"></div>
+            <div class="param-field"><label>Referenze diverse minime</label><input type="number" id="p_referenzeMinime" value="${p.referenzeMinime}"></div>
             <div class="param-field">
-              <label>Casse minime per referenza valida</label>
-              <input type="number" id="p_casseMinimePerReferenza" value="${p.casseMinimePerReferenza}">
-              <span class="hint">1 cassa = 6 bottiglie</span>
+              <label>Ordine minimo (€ + IVA)</label>
+              <input type="number" id="p_ordineMinimoEuro" value="${p.ordineMinimoEuro}">
+              <span class="hint">Imponibile dell'ordine</span>
             </div>
             <div class="param-field">
-              <label>Ordine minimo per qualificare (casse totali)</label>
-              <input type="number" id="p_ordineMinimoCasse" value="${p.ordineMinimoCasse}">
-              <span class="hint">Default 8 = 7 pagate + 1 omaggio (7+1)</span>
+              <label>Cliente attivabile se non ordina dal</label>
+              <select id="p_spentoDalAnno">
+                ${[0,1,2].map(k=>{ const y = Number(p.periodoInizio.slice(0,4)) - k; const sel = (p.spentoDalAnno||Number(p.periodoInizio.slice(0,4)))===y; return `<option value="${y}" ${sel?'selected':''}>1 gennaio ${y}${k===0?' (piano)':''}</option>`; }).join('')}
+              </select>
+              <span class="hint">Nessun ordine da questa data fino all'ordine di attivazione</span>
             </div>
             <div class="param-field">
-              <label>Finestra "cliente nuovo" per l'attivazione (mesi)</label>
+              <label><input type="checkbox" id="p_escludiNatalizi" ${p.escludiNatalizi?'checked':''}> Escludi abitudinari natalizi</label>
+              <span class="hint">Clienti che negli anni passati hanno fatto un solo ordine all'anno, sempre tra settembre e dicembre</span>
+            </div>
+
+            <div class="param-divider">Bonus premium</div>
+            <div class="param-field"><label>Primo inserimento EBB o Parosé (€)</label><input type="number" id="p_gettonePrestige" value="${p.gettonePrestige}"></div>
+            <div class="param-field"><label>Bottiglie minime</label><input type="number" id="p_bottiglieMinimePremium" value="${p.bottiglieMinimePremium}"></div>
+
+            <div class="param-divider">Bonus fidelizzazione</div>
+            <div class="param-field"><label>Per ogni cliente netto in più (€)</label><input type="number" id="p_retentionValore" value="${p.retentionValore}"></div>
+            <div class="param-field">
+              <label>Mesi confrontati</label>
               <input type="number" id="p_finestraMesi" value="${p.finestraMesi}">
-              <span class="hint">Nessun acquisto nei mesi precedenti al primo ordine in periodo</span>
+              <span class="hint">Mesi fino a fine campagna contro gli stessi mesi dell'anno prima</span>
             </div>
-
-            <div class="param-divider">Gettone prestige</div>
-            <div class="param-field"><label>Gettone EBB/Parosé (€)</label><input type="number" id="p_gettonePrestige" value="${p.gettonePrestige}"></div>
-
-            <div class="param-divider">Finestra saldo netto — per la retention (Orologio 2)</div>
             <div class="param-field" style="grid-column:1/-1;">
-              <span class="hint" style="font-size:11.5px;">
-                <b style="color:var(--bordeaux);">Non è legata al periodo campagna scelto sopra.</b> Il saldo netto guarda
-                sempre i mesi pieni indicati qui sotto, terminando esattamente alla data di fine del periodo campagna —
-                così un cliente HORECA con ciclo di riordino più lungo dei mesi di campagna (es. 3-4 mesi) non viene
-                marcato "perso" solo perché non gli è capitato di riordinare proprio dentro quella finestra corta.
-              </span>
+              <label><input type="checkbox" id="p_subentriAttivi" ${p.subentriAttivi?'checked':''}> Cambi di zona: il nuovo agente parte dai clienti del predecessore</label>
+              <span class="hint">${SUBENTRI.map(s=>s.nota).join(' · ')}</span>
             </div>
-            <div class="param-field">
-              <label>Ampiezza finestra saldo netto (mesi)</label>
-              <input type="number" id="p_finestraMesiDisplay" value="${p.finestraMesi}" disabled style="opacity:.6;">
-              <span class="hint">Condivisa con la finestra "cliente nuovo" qui sopra — modificala lì, si applica a entrambe</span>
+
+            <div class="param-divider">Agenti in gara</div>
+            <div class="param-field" style="grid-column:1/-1;">
+              <div style="display:flex;gap:8px;margin-bottom:8px;">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="document.querySelectorAll('.chk-agente').forEach(c=>c.checked=true)">Seleziona tutti</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="document.querySelectorAll('.chk-agente').forEach(c=>c.checked=false)">Togli tutti</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:4px 14px;max-height:320px;overflow:auto;border:1px solid #e5e0d8;border-radius:8px;padding:10px;font-size:13px;">
+                ${elencoAgenti().map(ag=>`<label style="display:flex;gap:6px;align-items:center;font-weight:400;">
+                  <input type="checkbox" class="chk-agente" value="${ag.cod}" ${(codiciInGara(p).size===0 || codiciInGara(p).has(ag.cod))?'checked':''}>
+                  <span>${ag.nome} <span style="color:var(--testo-mut);">#${ag.cod}</span></span></label>`).join('')}
+              </div>
+              <span class="hint">Solo gli agenti con la spunta maturano premi. Sono elencati gli agenti con vendite negli ultimi 2 anni.</span>
             </div>
-            <div class="param-field"><label>Retention per cliente netto (€)</label><input type="number" id="p_retentionValore" value="${p.retentionValore}"></div>
           </div>
           <div style="display:flex;justify-content:space-between;margin-top:22px;">
             <button class="btn btn-ghost btn-sm" onclick="ripristinaDefault()">Ripristina valori di default</button>
@@ -1035,11 +1152,16 @@ function apriParametri(){
 
 function salvaParametri(){
   const p = STATE.parametri;
-  const campi = ['premio3','premio4','premio5','referenzeMinime','gettonePrestige','retentionValore','casseMinimePerReferenza','finestraMesi','ordineMinimoCasse'];
+  const campi = ['premio3','premio4','premio5','referenzeMinime','ordineMinimoEuro','gettonePrestige','bottiglieMinimePremium','retentionValore','finestraMesi'];
   campi.forEach(c=>{
     const v = parseFloat(document.getElementById('p_'+c).value);
     if(!isNaN(v)) p[c] = v;
   });
+  p.escludiNatalizi = document.getElementById('p_escludiNatalizi').checked;
+  p.subentriAttivi = document.getElementById('p_subentriAttivi').checked;
+  p.spentoDalAnno = parseInt(document.getElementById('p_spentoDalAnno').value, 10);
+  if(p.spentoDalAnno === Number(p.periodoInizio.slice(0,4))) p.spentoDalAnno = null;
+  p.agentiInGara = Array.from(document.querySelectorAll('.chk-agente')).filter(c=>c.checked).map(c=>c.value).join(', ') || 'nessuno';
   ricalcola();
   salvaLocale();
   chiudiModale();
@@ -1047,8 +1169,7 @@ function salvaParametri(){
 }
 
 function ripristinaDefault(){
-  const periodoAttuale = { periodoInizio: STATE.parametri.periodoInizio, periodoFine: STATE.parametri.periodoFine };
-  STATE.parametri = { ...JSON.parse(JSON.stringify(PARAMETRI_DEFAULT)), ...periodoAttuale };
+  STATE.parametri = JSON.parse(JSON.stringify(PARAMETRI_DEFAULT));
   ricalcola();
   salvaLocale();
   apriParametri();
@@ -1061,46 +1182,57 @@ function esportaExcel(){
   const righeTabella = STATE.risultati.slice().sort((a,b)=>b.totale-a.totale).map(r=>({
     'Agente': r.nome,
     'Attivazioni qualificate (premio)': r.nuoviQualificati,
-    'Nuovi netti (12 mesi, per retention)': r.nuoviNettiCount,
-    'Persi netti (12 mesi, per retention)': r.persiNettiCount,
+    'Nuovi netti (fidelizzazione)': r.nuoviNettiCount,
+    'Persi netti (fidelizzazione)': r.persiNettiCount,
     'Saldo netto (12 mesi)': r.saldoNetto,
     'Premi attivazione (€)': Math.round(r.totPremiAttivazione),
-    'Gettoni prestige (€)': Math.round(r.totGettoni),
-    'Retention (€)': Math.round(r.retention),
+    'Premium EBB/Parosé (€)': Math.round(r.totGettoni),
+    'Fidelizzazione (€)': Math.round(r.retention),
     'Totale da liquidare (€)': Math.round(r.totale)
   }));
 
   const totRow = {
     'Agente': 'TOTALE RETE',
     'Attivazioni qualificate (premio)': STATE.risultati.reduce((s,a)=>s+a.nuoviQualificati,0),
-    'Nuovi netti (12 mesi, per retention)': STATE.risultati.reduce((s,a)=>s+a.nuoviNettiCount,0),
-    'Persi netti (12 mesi, per retention)': STATE.risultati.reduce((s,a)=>s+a.persiNettiCount,0),
+    'Nuovi netti (fidelizzazione)': STATE.risultati.reduce((s,a)=>s+a.nuoviNettiCount,0),
+    'Persi netti (fidelizzazione)': STATE.risultati.reduce((s,a)=>s+a.persiNettiCount,0),
     'Saldo netto (12 mesi)': STATE.risultati.reduce((s,a)=>s+a.saldoNetto,0),
     'Premi attivazione (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totPremiAttivazione,0)),
-    'Gettoni prestige (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totGettoni,0)),
-    'Retention (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.retention,0)),
+    'Premium EBB/Parosé (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totGettoni,0)),
+    'Fidelizzazione (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.retention,0)),
     'Totale da liquidare (€)': Math.round(STATE.risultati.reduce((s,a)=>s+a.totale,0))
   };
   righeTabella.push(totRow);
 
+  const L = limitiCampagna(p);
   const parametriRighe = [
-    {Parametro:'Periodo campagna (attivazioni + gettoni) — Orologio 1', Valore: p.periodoInizio + ' → ' + p.periodoFine},
-    {Parametro:'Finestra saldo netto (retention) — Orologio 2', Valore: p.finestraMesi + ' mesi terminanti a ' + p.periodoFine + ', confrontati coi ' + p.finestraMesi + ' mesi precedenti — indipendente dall\'inizio periodo campagna'},
-    {Parametro:'Premio 3 referenze', Valore: p.premio3 + ' €'},
-    {Parametro:'Premio 4 referenze', Valore: p.premio4 + ' €'},
-    {Parametro:'Premio 5+ referenze', Valore: p.premio5 + ' €'},
-    {Parametro:'Gettone prestige EBB/Parosé', Valore: p.gettonePrestige + ' €'},
-    {Parametro:'Retention per cliente netto', Valore: p.retentionValore + ' €'},
-    {Parametro:'Referenze minime per qualificare', Valore: p.referenzeMinime},
-    {Parametro:'Casse minime per referenza valida', Valore: p.casseMinimePerReferenza},
-    {Parametro:'Finestra "cliente nuovo" per attivazione (mesi)', Valore: p.finestraMesi},
-    {Parametro:'Ordine minimo per qualificare (casse totali)', Valore: p.ordineMinimoCasse},
+    {Parametro:'Campagna (attivazioni + premium)', Valore: dataIT(L.inizio) + ' → ' + dataIT(L.fine)},
+    {Parametro:'Dati vendite aggiornati al', Valore: STATE.importReport ? dataIT(STATE.importReport.giornoMax) : '—'},
+    {Parametro:'Cliente attivabile', Valore: 'nessun ordine dal ' + dataIT(L.spentoDal) + ' fino all\'attivazione'},
+    {Parametro:'Ordine minimo', Valore: p.ordineMinimoEuro + ' € + IVA, almeno ' + p.referenzeMinime + ' referenze diverse'},
+    {Parametro:'Bonus attivazione', Valore: '3 ref ' + p.premio3 + ' € · 4 ref ' + p.premio4 + ' € · 5+ ref ' + p.premio5 + ' €'},
+    {Parametro:'Abitudinari natalizi', Valore: p.escludiNatalizi ? 'esclusi' : 'inclusi'},
+    {Parametro:'Bonus premium (primo EBB o Parosé)', Valore: p.gettonePrestige + ' €, minimo ' + p.bottiglieMinimePremium + ' bottiglie'},
+    {Parametro:'Bonus fidelizzazione', Valore: p.retentionValore + ' € per cliente netto; ' + p.finestraMesi + ' mesi fino a ' + p.periodoFine + ' contro i ' + p.finestraMesi + ' mesi prima'},
+    {Parametro:'Cambi di zona', Valore: p.subentriAttivi ? SUBENTRI.map(s=>s.nota).join(' · ') : 'non considerati'},
+    {Parametro:'Agenti in gara (codici)', Valore: p.agentiInGara || 'tutti'},
+    {Parametro:'Da verificare a mano', Valore: 'fatture non saldate e clienti con scaduti'},
     {Parametro:'Data/ora esportazione', Valore: new Date().toLocaleString('it-IT')}
   ];
 
+  const dettaglio = [];
+  STATE.risultati.forEach(r=>{
+    r.attivazioni.forEach(a=>dettaglio.push({Agente:r.nome, Tipo:'Attivazione', Cliente:nomeCliente(a.codCli), 'Cod. cliente':a.codCli, Data:dataIT(a.data), 'Imponibile ordine (€)':Math.round(a.importo), Referenze:a.nRef + ' (' + a.referenze.map(nomeReferenza).join(', ') + ')', 'Premio (€)':a.premio, Note:a.maiVisto?'cliente mai visto':'cliente riattivato'}));
+    r.gettoni.forEach(g=>dettaglio.push({Agente:r.nome, Tipo:'Premium ' + g.referenza, Cliente:nomeCliente(g.codCli), 'Cod. cliente':g.codCli, Data:dataIT(g.data), Referenze:g.bottiglie + ' bottiglie', 'Premio (€)':g.importo}));
+    (r.esclusi||[]).forEach(x=>dettaglio.push({Agente:r.nome, Tipo:'Escluso', Cliente:nomeCliente(x.codCli), 'Cod. cliente':x.codCli, Data:dataIT(x.data), 'Premio (€)':0, Note:x.motivo}));
+    r.nuoviNetti.forEach(n=>dettaglio.push({Agente:r.nome, Tipo:'Fidelizzazione: nuovo', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:meseLabel(n.monthIndex)}));
+    r.persiNetti.forEach(n=>dettaglio.push({Agente:r.nome, Tipo:'Fidelizzazione: perso', Cliente:nomeCliente(n.codCli), 'Cod. cliente':n.codCli, Data:'ultimo ' + meseLabel(n.ultimoAcquisto)}));
+  });
+
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(righeTabella), 'Riepilogo agenti');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(parametriRighe), 'Parametri usati');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dettaglio), 'Dettaglio clienti');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(parametriRighe), 'Regole usate');
   XLSX.writeFile(wb, `Canvass_Liquidazione_${p.periodoInizio}_${p.periodoFine}.xlsx`);
 }
 
@@ -1134,7 +1266,7 @@ function riprendiSessione(dati){
   STATE.orders = buildOrders(dati.rows);
   STATE.nomiClienti = buildNomiClienti(dati.rows);
   STATE.importReport = dati.importReport;
-  STATE.parametri = dati.parametri;
+  STATE.parametri = { ...JSON.parse(JSON.stringify(PARAMETRI_DEFAULT)), ...(dati.parametri||{}) };
   ricalcola();
   vaiAllaDashboard();
 }
